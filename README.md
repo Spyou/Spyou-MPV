@@ -7,7 +7,7 @@ Your own Flutter widgets draw the controls on top.
 | | Android | iOS |
 |---|---|---|
 | mpv + FFmpeg | `mpv-android-lib` (libmpv, FFmpeg) | MPVKit (libmpv, FFmpeg), via Swift Package Manager |
-| Picture | `TextureView` as a texture-layer platform view | `CAMetalLayer` |
+| Picture | a Flutter texture sized to the video (Flutter scales it, so rotation stays smooth) | `CAMetalLayer` in a platform view |
 | Hardware decode | `mediacodec` (`hwdec=auto`) | VideoToolbox (`hwdec=videotoolbox`) |
 | Picture in Picture | left to your app's Activity (`isPipSupported()` is `false`) | built in (`startPip`, `setAutoPip`) |
 | Minimum version | Android 7.0 (API 24) | iOS 15 |
@@ -19,7 +19,7 @@ Your own Flutter widgets draw the controls on top.
 - Audio, subtitle and video tracks: list them, switch them, add external subtitle or audio files.
 - Chapters, speed, volume (up to 400% on Android, 200% on iOS), audio and subtitle delay, shaders, night mode.
 - Subtitle text (plain and with ASS tags) is exposed, so the app can draw its own subtitles. Or let mpv draw them with libass.
-- Resize modes (fit, fill, stretch), zoom, interpolation.
+- Fit modes: on Android pass `fit:` to `MpvView` (Flutter does the fitting); on iOS use `setResizeMode`. Zoom and interpolation too.
 - Any mpv property or command is reachable through `setProperty`, `getProperty` and `command`.
 
 Sensible defaults are already set (cache sizes, protocol whitelist, subtitle margins, `apply-profile fast` on Android).

@@ -4,17 +4,12 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
-import android.view.SurfaceControl
-import android.view.SurfaceHolder
-import android.view.SurfaceView
-import android.view.TextureView
-import android.widget.FrameLayout
+import io.flutter.view.TextureRegistry
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
 import java.io.File
@@ -40,7 +35,6 @@ internal class MpvPlayer(
     private val released = AtomicBoolean(false)
     private val mpv = MPV(context)
     private var surfaceAttached = false
-    private var host: Host? = null
 
     // ---- audio focus -------------------------------------------------------
     // Ask for focus when playback starts so other apps stop. Pause on a call or another
@@ -219,12 +213,47 @@ internal class MpvPlayer(
 
     // ---- surface -----------------------------------------------------------
 
-    fun createHost(): FrameLayout = Host(context).also { host = it }
+    // The video goes into a Flutter texture, like any other Flutter video widget. Flutter
+    // scales the texture to its box, so rotating or resizing the page never waits on a
+    // native view. (A native view embedded in Flutter lagged half a second behind the
+    // layout, and the video showed cropped meanwhile.)
+    private var texEntry: TextureRegistry.SurfaceTextureEntry? = null
+    private var texSurface: Surface? = null
 
-    fun detachHost() {
-        host = null
-        exec { detachSurfaceNow() }
+    /** Creates the texture mpv draws into and returns its id for a Dart `Texture` widget. */
+    fun createTexture(registry: TextureRegistry): Long {
+        releaseTexture()
+        val entry = registry.createSurfaceTexture()
+        entry.surfaceTexture().setDefaultBufferSize(1280, 720)
+        val surface = Surface(entry.surfaceTexture())
+        texEntry = entry
+        texSurface = surface
+        attach(surface)
+        resize(1280, 720)
+        return entry.id()
     }
+
+    /** The texture is sized to the video, so mpv fills it and Flutter does the fitting. */
+    fun setTextureSize(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        texEntry?.surfaceTexture()?.setDefaultBufferSize(w, h)
+        resize(w, h)
+    }
+
+    /** [onlyId]: release only if that texture is still the current one (a newer view may own it now). */
+    fun releaseTexture(onlyId: Long? = null) {
+        val entry = texEntry ?: return
+        if (onlyId != null && entry.id() != onlyId) return
+        val surface = texSurface
+        texEntry = null
+        texSurface = null
+        exec {
+            detachSurfaceNow()
+            surface?.release()
+            main.post { entry.release() }
+        }
+    }
+
 
     private fun attach(surface: Surface) = exec {
         mpv.attachSurface(surface)
@@ -248,66 +277,6 @@ internal class MpvPlayer(
         }
     }
 
-    private inner class Host(context: Context) : FrameLayout(context) {
-        init {
-            // A TextureView, hosted as a texture-layer platform view. The SurfaceView route
-            // needs hybrid composition, which stalled Flutter's own drawing in apps with
-            // a busy screen on top of the video (frozen controls while mpv kept playing).
-            addView(textureView())
-        }
-
-        // API 29+: draw into our own SurfaceControl layer so the video goes straight
-        // to the compositor instead of through an extra copy.
-        private fun surfaceView() = SurfaceView(context).apply {
-            holder.addCallback(object : SurfaceHolder.Callback {
-                private lateinit var layer: SurfaceControl
-                private lateinit var output: Surface
-
-                override fun surfaceCreated(h: SurfaceHolder) {
-                    val f = h.surfaceFrame
-                    layer = SurfaceControl.Builder()
-                        .setName("spyou-mpv video")
-                        .setParent(surfaceControl)
-                        .setBufferSize(f.width(), f.height())
-                        .build()
-                    output = Surface(layer)
-                    SurfaceControl.Transaction().use { it.setLayer(layer, 1).setVisibility(layer, true).apply() }
-                    attach(output)
-                }
-
-                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
-                    SurfaceControl.Transaction().use { it.setBufferSize(layer, w, hh).apply() }
-                    resize(w, hh)
-                }
-
-                override fun surfaceDestroyed(h: SurfaceHolder) {
-                    val oldLayer = layer
-                    val oldOutput = output
-                    SurfaceControl.Transaction().use { it.reparent(oldLayer, null).apply() }
-                    exec { detachSurfaceNow() }
-                    oldOutput.release()
-                    oldLayer.release()
-                }
-            })
-        }
-
-        private fun textureView() = TextureView(context).apply {
-            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                private lateinit var output: Surface
-                override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
-                    output = Surface(t); attach(output); resize(w, h)
-                }
-                override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) = resize(w, h)
-                override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
-                    val o = output
-                    exec { detachSurfaceNow() }
-                    o.release(); t.release()
-                    return false
-                }
-                override fun onSurfaceTextureUpdated(t: SurfaceTexture) = Unit
-            }
-        }
-    }
 
     // ---- events ------------------------------------------------------------
 
@@ -365,8 +334,14 @@ internal class MpvPlayer(
         main.post { abandonFocus() }
         // Runs on the worker so it queues behind any in-flight mpv call.
         runCatching {
+            val entry = texEntry
+            val surface = texSurface
+            texEntry = null
+            texSurface = null
             worker.execute {
                 detachSurfaceNow()
+                surface?.release()
+                main.post { entry?.release() }
                 runCatching { mpv.close() }
                 worker.shutdown()
             }

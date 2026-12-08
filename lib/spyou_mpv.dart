@@ -12,8 +12,6 @@ import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
-import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -303,12 +301,16 @@ class MpvPlayer {
   }
 }
 
-/// Shows the video of [player]. Android: hybrid composition, so the native
-/// SurfaceView is composited by the system, not copied through a Flutter texture.
-/// iOS: a UIView hosting the player's Metal layer.
+/// Shows the video of [player].
+///
+/// Android: a Flutter texture sized to the video. Flutter scales it to the widget, so
+/// rotating or resizing the page is just a rescale. [fit] says how it fills the box.
+/// iOS: a UIView hosting the player's Metal layer (mpv does the fitting there, see
+/// [MpvPlayer.setResizeMode]).
 class MpvView extends StatelessWidget {
-  const MpvView({super.key, required this.player});
+  const MpvView({super.key, required this.player, this.fit = BoxFit.contain});
   final MpvPlayer player;
+  final BoxFit fit;
 
   @override
   Widget build(BuildContext context) {
@@ -319,25 +321,82 @@ class MpvView extends StatelessWidget {
         creationParamsCodec: const StandardMessageCodec(),
       );
     }
-    return PlatformViewLink(
-      viewType: 'spyou_mpv/view',
-      surfaceFactory: (context, controller) => AndroidViewSurface(
-        controller: controller as AndroidViewController,
-        gestureRecognizers: const <Factory<OneSequenceGestureRecognizer>>{},
-        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+    return _TextureVideo(player: player, fit: fit);
+  }
+}
+
+class _TextureVideo extends StatefulWidget {
+  const _TextureVideo({required this.player, required this.fit});
+  final MpvPlayer player;
+  final BoxFit fit;
+
+  @override
+  State<_TextureVideo> createState() => _TextureVideoState();
+}
+
+class _TextureVideoState extends State<_TextureVideo> {
+  int? _textureId;
+  int _w = 0;
+  int _h = 0;
+  StreamSubscription<MpvEvent>? _sub;
+  bool _gone = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _sub = widget.player.events.listen((e) {
+      if (e.event == 'property' && (e.name == 'video-params/w' || e.name == 'video-params/h')) {
+        _syncSize();
+      }
+    });
+    _create();
+  }
+
+  Future<void> _create() async {
+    final id = await _methods.invokeMethod<int>('createTexture', {'id': widget.player.id});
+    if (_gone) {
+      await _methods.invokeMethod('releaseTexture', {'id': widget.player.id, 'textureId': id});
+      return;
+    }
+    _textureId = id;
+    _syncSize();
+    if (mounted) setState(() {});
+  }
+
+  /// The texture matches the video, so mpv fills it edge to edge.
+  void _syncSize() {
+    final w = widget.player.videoWidth;
+    final h = widget.player.videoHeight;
+    if (_textureId == null || w <= 0 || h <= 0 || (w == _w && h == _h)) return;
+    _w = w;
+    _h = h;
+    _methods.invokeMethod('setTextureSize', {'id': widget.player.id, 'w': w, 'h': h});
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _gone = true;
+    _sub?.cancel();
+    final t = _textureId;
+    if (t != null) {
+      _methods.invokeMethod('releaseTexture', {'id': widget.player.id, 'textureId': t});
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_textureId == null || _w <= 0 || _h <= 0) return const SizedBox.expand();
+    return ClipRect(
+      child: FittedBox(
+        fit: widget.fit,
+        child: SizedBox(
+          width: _w.toDouble(),
+          height: _h.toDouble(),
+          child: Texture(textureId: _textureId!),
+        ),
       ),
-      onCreatePlatformView: (params) {
-        return PlatformViewsService.initSurfaceAndroidView(
-          id: params.id,
-          viewType: 'spyou_mpv/view',
-          layoutDirection: TextDirection.ltr,
-          creationParams: {'id': player.id},
-          creationParamsCodec: const StandardMessageCodec(),
-          onFocus: () => params.onFocusChanged(true),
-        )
-          ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
-          ..create();
-      },
     );
   }
 }
