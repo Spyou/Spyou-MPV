@@ -17,6 +17,23 @@ final class MpvMetalLayer: CAMetalLayer {
         set { lock.lock(); consumes = newValue; lock.unlock() }
     }
 
+    private var suspended = false
+
+    /// While true no drawables are handed out, so mpv stops touching a GPU that was lost
+    /// (the core is being rebuilt). Reading it from mpv's render thread is safe.
+    var renderingSuspended: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return suspended }
+        set { lock.lock(); suspended = newValue; lock.unlock() }
+    }
+
+    override func nextDrawable() -> CAMetalDrawable? {
+        if renderingSuspended {
+            Thread.sleep(forTimeInterval: 0.02) // don't let mpv spin while we wait
+            return nil
+        }
+        return super.nextDrawable()
+    }
+
     /// Called by libmpv on its render thread for every decoded VideoToolbox frame.
     @objc(nuvioEnqueuePiPFrame:presentationTime:isPictureInPictureFrame:)
     func enqueuePipFrame(_ pixelBuffer: CVPixelBuffer, presentationTime: Double, isPictureInPictureFrame: Bool) {

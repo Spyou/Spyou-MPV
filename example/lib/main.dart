@@ -38,6 +38,8 @@ class _HarnessState extends State<Harness> {
     setState(() => _p = p);
     await p.setAutoPip(true);
     await p.open(_url.text.trim());
+    // `--dart-define=AUTOLOSS=true`: pretend the GPU is lost 10 s in, to check the rebuild.
+    if (const bool.fromEnvironment('AUTOLOSS')) Timer(const Duration(seconds: 10), p.debugGpuLoss);
     _timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       final drops = await p.getProperty('frame-drop-count');
       final delayed = await p.getProperty('vo-delayed-frame-count');
@@ -95,6 +97,7 @@ class _HarnessState extends State<Harness> {
           IconButton(onPressed: () => p?.play(), icon: const Icon(Icons.play_arrow)),
           IconButton(onPressed: () => p?.pause(), icon: const Icon(Icons.pause)),
           IconButton(onPressed: () => p?.startPip(), icon: const Icon(Icons.picture_in_picture_alt)),
+          IconButton(onPressed: () => p?.debugGpuLoss(), icon: const Icon(Icons.memory)),
           IconButton(
             onPressed: () => p?.seek(p.position + const Duration(seconds: 10)),
             icon: const Icon(Icons.forward_10),

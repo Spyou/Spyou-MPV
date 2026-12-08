@@ -223,6 +223,9 @@ class MpvPlayer {
 
   Future<bool> isPipSupported() async =>
       (await _methods.invokeMethod<bool>('pipSupported', {'id': id})) ?? false;
+  /// For tests only: makes the iOS player behave as if the GPU was lost, so the
+  /// rebuild path can be checked. Does nothing on Android.
+  Future<void> debugGpuLoss() => _methods.invokeMethod('debugGpuLoss', {'id': id});
   Future<void> startPip() => _methods.invokeMethod('pipStart', {'id': id});
   Future<void> stopPip() => _methods.invokeMethod('pipStop', {'id': id});
 

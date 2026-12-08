@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import QuartzCore
+import Metal
 import Libmpv
 
 /// One libmpv instance drawing into a CAMetalLayer (Vulkan on MoltenVK).
@@ -28,6 +29,29 @@ final class MpvPlayer {
     private var lastStart: Double?
     private var lastPlay = true
     private var observers: [NSObjectProtocol] = []
+
+    // What we need to bring a rebuilt core back to where the old one was (queue only).
+    private var lastTimePos = 0.0
+    private var remembered: [String: String] = [:]
+    private var rememberedCommands: [[String]] = []
+    private var restorePlay: Bool?       // set while a rebuilt core is loading
+    private var hwdecBeforeBackground: String?
+
+    // GPU-loss recovery. Main thread only, except `sawLossInLog` (queue).
+    private var sawLossInLog = false
+    private var lossPending = false
+    private var recovering = false
+    private var gaveUp = false
+    private var lossDetectedAt: CFTimeInterval = 0
+    private var lossAttempts = 0
+    private var lastRecovery: CFTimeInterval = 0
+    private var probeWork: DispatchWorkItem?
+    private var gpuQueue: MTLCommandQueue?
+    private var gpuBuffer: MTLBuffer?
+    private static let probeInterval: CFTimeInterval = 0.75
+    private static let recoveryDeadline: CFTimeInterval = 60
+    private static let recoveryCooldown: CFTimeInterval = 10
+    private static let maxAttempts = 3
 
     private static let observed: [(String, mpv_format)] = [
         ("pause", MPV_FORMAT_FLAG),
@@ -112,7 +136,6 @@ final class MpvPlayer {
             ("demuxer-max-bytes", "\((lowMemory ? 32 : 64) * mb)"),
             ("demuxer-max-back-bytes", "\((lowMemory ? 8 : 32) * mb)"),
             ("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]"),
-            ("ytdl", "no"),
             ("msg-level", "all=warn"),
             ("idle", "yes"),
             ("keep-open", "yes"),
@@ -136,6 +159,7 @@ final class MpvPlayer {
         }
 
         mpv_initialize(ctx)
+        mpv_request_log_messages(ctx, "warn") // only to spot a lost GPU
         for (name, fmt) in Self.observed { mpv_observe_property(ctx, 0, name, fmt) }
 
         mpv_set_wakeup_callback(ctx, { raw in
@@ -159,6 +183,8 @@ final class MpvPlayer {
         queue.async {
             self.fileLoaded = false
             self.lastUrl = url; self.lastStart = start; self.lastPlay = play
+            self.rememberedCommands.removeAll()
+            ["aid", "sid", "secondary-sid"].forEach { self.remembered[$0] = nil }
             self.loadNow(url: url, start: start, play: play)
         }
     }
@@ -174,11 +200,22 @@ final class MpvPlayer {
 
     func setPause(_ pause: Bool) { queue.async { self.setString("pause", pause ? "yes" : "no") } }
     func seek(_ seconds: Double) { queue.async { self.command(["seek", String(format: "%.3f", seconds), "absolute+exact"]) } }
-    func setProperty(_ name: String, _ value: String) { queue.async { self.setString(name, value) } }
+    func setProperty(_ name: String, _ value: String) {
+        queue.async {
+            // Kept so a rebuilt core can get them back. Play state and video track are managed here.
+            if name != "pause" && name != "vid" { self.remembered[name] = value }
+            self.setString(name, value)
+        }
+    }
     func setOption(_ name: String, _ value: String) {
         queue.async { if let m = self.mpv { mpv_set_option_string(m, name, value) } }
     }
-    func run(_ args: [String]) { queue.async { self.command(args) } }
+    func run(_ args: [String]) {
+        queue.async {
+            if let first = args.first, first == "sub-add" || first == "audio-add" { self.rememberedCommands.append(args) }
+            self.command(args)
+        }
+    }
     func getProperty(_ name: String) -> String? { queue.sync { self.getString(name) } }
 
     func seekBy(_ seconds: Double) { queue.async { self.command(["seek", String(format: "%.3f", seconds), "relative"]) } }
@@ -211,6 +248,11 @@ final class MpvPlayer {
 
     private func watchLifecycle() {
         let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                if self?.hwdecBeforeBackground == nil { self?.hwdecBeforeBackground = self?.getString("hwdec-current") }
+            }
+        })
         observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
             // Keep drawing if Picture in Picture is up or about to start by itself.
             if let pip = self?.pip, pip.keepsPlaybackAlive || pip.startsAutomatically { return }
@@ -219,6 +261,161 @@ final class MpvPlayer {
         observers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
             self?.queue.async { self?.setString("vid", "auto") }
         })
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.restoreHardwareDecodingIfLost()
+            DispatchQueue.main.async { if self?.lossPending == true { self?.scheduleProbe(after: 0) } }
+        })
+    }
+
+    // MARK: hardware decoding after an interruption
+    // A call, Siri or a long background stay can take VideoToolbox away from us. Either the
+    // decoder shows up as "no", or it looks fine but frames stop. Turning hwdec off and on
+    // again brings it back.
+
+    private func restoreHardwareDecodingIfLost() {
+        let configured = options["hwdec"] ?? "videotoolbox"
+        guard configured != "no" else { return }
+        if pip?.isActive == true { queue.async { self.hwdecBeforeBackground = nil }; return }
+        queue.async {
+            let before = self.hwdecBeforeBackground ?? ""
+            self.hwdecBeforeBackground = nil
+            guard !before.isEmpty, before != "no" else { return }
+            let now = self.getString("hwdec-current") ?? ""
+            if now.isEmpty || now == "no" { self.reinitHwdec(configured, why: "decoder lost"); return }
+            self.checkFramesAdvance(configured)
+        }
+    }
+
+    private func checkFramesAdvance(_ configured: String) {
+        guard getString("pause") != "yes" else { return }
+        let start = Int(getString("estimated-frame-number") ?? "") ?? 0
+        queue.asyncAfter(deadline: .now() + 1.2) {
+            guard self.mpv != nil, self.getString("pause") != "yes" else { return }
+            if ["seeking", "paused-for-cache", "eof-reached"].contains(where: { self.getString($0) == "yes" }) { return }
+            let end = Int(self.getString("estimated-frame-number") ?? "") ?? 0
+            if end <= start { self.reinitHwdec(configured, why: "frames stopped at \(end)") }
+        }
+    }
+
+    private func reinitHwdec(_ configured: String, why: String) {
+        NSLog("[spyou_mpv] reinitialising hwdec=%@ (%@)", configured, why)
+        setString("hwdec", "no")
+        setString("hwdec", configured)
+    }
+
+    // MARK: lost GPU
+    // iOS can take the GPU away (VK_ERROR_DEVICE_LOST); mpv's renderer is then dead for good.
+    // We stop it drawing, wait until the GPU answers again, then build a fresh core and
+    // reload the same file at the same position with the same settings.
+
+    /// Called on `queue` when mpv logs that the device was lost (also by the test hook).
+    private func onDeviceLost() {
+        guard !sawLossInLog else { return }
+        sawLossInLog = true
+        let pos = lastTimePos, playing = !isPaused
+        DispatchQueue.main.async { self.handleDeviceLost(position: pos, playing: playing) }
+    }
+
+    /// Test hook: pretend mpv reported a lost GPU.
+    func simulateGpuLoss() { queue.async { self.onDeviceLost() } }
+
+    private var lossPosition = 0.0
+    private var lossPlaying = true
+
+    private func handleDeviceLost(position: Double, playing: Bool) {
+        guard !destroyed, !gaveUp, !lossPending, !recovering else { return }
+        lossPending = true
+        lossDetectedAt = CACurrentMediaTime()
+        lossPosition = position
+        lossPlaying = playing
+        NSLog("[spyou_mpv] GPU device lost at %.1fs; waiting for the GPU", position)
+        metalLayer.renderingSuspended = true
+        scheduleProbe(after: 0)
+    }
+
+    private func scheduleProbe(after delay: CFTimeInterval) {
+        probeWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.probeStep() }
+        probeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func probeStep() {
+        guard lossPending, !recovering, !destroyed else { return }
+        if CACurrentMediaTime() - lossDetectedAt > Self.recoveryDeadline { giveUp("the GPU never came back"); return }
+        scheduleProbe(after: Self.probeInterval)
+        probeGpu { [weak self] ok in
+            guard let self, ok, self.lossPending, !self.recovering else { return }
+            self.probeWork?.cancel()
+            self.rebuild()
+        }
+    }
+
+    private func probeGpu(_ done: @escaping (Bool) -> Void) {
+        if gpuQueue == nil {
+            guard let device = metalLayer.device ?? MTLCreateSystemDefaultDevice(),
+                  let q = device.makeCommandQueue(),
+                  let b = device.makeBuffer(length: 4, options: .storageModePrivate) else { done(false); return }
+            gpuQueue = q; gpuBuffer = b
+        }
+        guard let cb = gpuQueue?.makeCommandBuffer(), let blit = cb.makeBlitCommandEncoder(), let buf = gpuBuffer else {
+            done(false); return
+        }
+        blit.fill(buffer: buf, range: 0..<4, value: 0)
+        blit.endEncoding()
+        cb.addCompletedHandler { c in
+            let ok = c.status == .completed && c.error == nil
+            DispatchQueue.main.async { done(ok) }
+        }
+        cb.commit()
+    }
+
+    private func rebuild() {
+        let now = CACurrentMediaTime()
+        if now - lastRecovery > Self.recoveryCooldown { lossAttempts = 0 }
+        guard lossAttempts < Self.maxAttempts else { giveUp("rebuilt \(lossAttempts) times and it keeps failing"); return }
+        lossAttempts += 1
+        lastRecovery = now
+        lossPending = false
+        recovering = true
+        let pos = lossPosition, play = lossPlaying
+        NSLog("[spyou_mpv] GPU is back; rebuilding the player (attempt %d, resume at %.1fs)", lossAttempts, pos)
+        queue.async {
+            guard !self.destroyed else { return }
+            if let m = self.mpv {
+                mpv_set_wakeup_callback(m, nil, nil)
+                mpv_terminate_destroy(m)
+                self.mpv = nil
+            }
+            self.sawLossInLog = false
+            self.fileLoaded = false
+            self.setup()
+            guard self.mpv != nil, let url = self.lastUrl else {
+                DispatchQueue.main.async { self.giveUp("could not create a new player") }
+                return
+            }
+            self.restorePlay = play
+            self.metalLayer.renderingSuspended = false
+            self.loadNow(url: url, start: pos, play: false)
+        }
+    }
+
+    /// After the rebuilt core has loaded the file: put back the settings, then play or stay paused.
+    private func finishRestore(play: Bool) {
+        rememberedCommands.forEach { command($0) }
+        remembered.forEach { setString($0.key, $0.value) }
+        setString("pause", play ? "no" : "yes")
+        DispatchQueue.main.async { self.recovering = false }
+    }
+
+    private func giveUp(_ why: String) {
+        probeWork?.cancel()
+        lossPending = false
+        recovering = false
+        gaveUp = true
+        metalLayer.renderingSuspended = false
+        NSLog("[spyou_mpv] GPU recovery abandoned: %@", why)
+        send("end-file", value: ["reason": "error", "error": "Video output was lost and could not be restarted."])
     }
 
     // MARK: mpv helpers (call on `queue`)
@@ -258,7 +455,11 @@ final class MpvPlayer {
             case MPV_EVENT_PROPERTY_CHANGE: onProperty(ev)
             case MPV_EVENT_FILE_LOADED:
                 fileLoaded = true
+                if let play = restorePlay { restorePlay = nil; finishRestore(play: play) }
                 send("file-loaded")
+            case MPV_EVENT_LOG_MESSAGE:
+                let m = ev.data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
+                if let t = m.text, String(cString: t).contains("VK_ERROR_DEVICE_LOST") { onDeviceLost() }
             case MPV_EVENT_END_FILE:
                 let e = ev.data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
                 let reason: String
@@ -290,7 +491,9 @@ final class MpvPlayer {
         case MPV_FORMAT_INT64:
             send("property", name: name, value: Int(data.assumingMemoryBound(to: Int64.self).pointee))
         case MPV_FORMAT_DOUBLE:
-            send("property", name: name, value: data.assumingMemoryBound(to: Double.self).pointee)
+            let d = data.assumingMemoryBound(to: Double.self).pointee
+            if name == "time-pos" { lastTimePos = d }
+            send("property", name: name, value: d)
         case MPV_FORMAT_STRING:
             let s = data.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee.map { String(cString: $0) }
             send("property", name: name, value: s)

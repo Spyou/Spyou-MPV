@@ -61,7 +61,7 @@ class SpyouMpvPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             "command" -> { p.command(call.argument<List<String>>("args")!!); result.success(null) }
             // Android PiP belongs to the app's Activity, not the plugin.
             "pipSupported" -> result.success(false)
-            "pipStart", "pipStop", "pipAuto" -> result.success(null)
+            "pipStart", "pipStop", "pipAuto", "debugGpuLoss" -> result.success(null)
             "dispose" -> { p.release(); players.remove(p.id); result.success(null) }
             else -> result.notImplemented()
         }

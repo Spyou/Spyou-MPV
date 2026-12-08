@@ -1,6 +1,9 @@
 package online.zangetsu.spyou_mpv
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
@@ -38,6 +41,62 @@ internal class MpvPlayer(
     private val mpv = MPV(context)
     private var surfaceAttached = false
     private var host: Host? = null
+
+    // ---- audio focus -------------------------------------------------------
+    // Ask for focus when playback starts so other apps stop. Pause on a call or another
+    // app taking over, and resume after a short interruption if we were playing.
+    // Everything here runs on the main thread. Pass option audioFocus=false to opt out.
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val useAudioFocus = options["audioFocus"] != "false"
+    @Volatile private var paused = true
+    private var hasFocus = false
+    private var resumeOnGain = false
+
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                hasFocus = true
+                if (resumeOnGain) { resumeOnGain = false; setPause(false) }
+            }
+            AudioManager.AUDIOFOCUS_LOSS -> { abandonFocus(); setPause(true) }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                hasFocus = false
+                resumeOnGain = resumeOnGain || !paused
+                setPause(true)
+            }
+            // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK: the system lowers our volume itself.
+        }
+    }
+
+    private val focusRequest: AudioFocusRequest? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setOnAudioFocusChangeListener(focusListener)
+                .build()
+        } else null
+
+    @Suppress("DEPRECATION")
+    private fun requestFocus() {
+        resumeOnGain = false
+        if (!useAudioFocus || hasFocus) return
+        val r = if (focusRequest != null) audioManager.requestAudioFocus(focusRequest)
+        else audioManager.requestAudioFocus(focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+        hasFocus = r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    @Suppress("DEPRECATION")
+    private fun abandonFocus() {
+        hasFocus = false
+        resumeOnGain = false
+        if (focusRequest != null) audioManager.abandonAudioFocusRequest(focusRequest)
+        else audioManager.abandonAudioFocus(focusListener)
+    }
 
     private val observed = mapOf(
         "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
@@ -257,7 +316,13 @@ internal class MpvPlayer(
     private inner class Observer : MPV.EventObserver {
         override fun eventProperty(property: String) = send("property", property, null)
         override fun eventProperty(property: String, value: Long) = send("property", property, value)
-        override fun eventProperty(property: String, value: Boolean) = send("property", property, value)
+        override fun eventProperty(property: String, value: Boolean) {
+            if (property == "pause") {
+                paused = value
+                if (!value) main.post { if (!released.get()) requestFocus() }
+            }
+            send("property", property, value)
+        }
         override fun eventProperty(property: String, value: String) = send("property", property, value)
         override fun eventProperty(property: String, value: Double) = send("property", property, value)
         // track-list / chapter-list arrive as nodes; Dart parses the JSON.
@@ -294,6 +359,7 @@ internal class MpvPlayer(
 
     fun release() {
         if (!released.compareAndSet(false, true)) return
+        main.post { abandonFocus() }
         // Runs on the worker so it queues behind any in-flight mpv call.
         runCatching {
             worker.execute {

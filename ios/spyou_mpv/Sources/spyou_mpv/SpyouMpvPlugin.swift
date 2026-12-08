@@ -55,6 +55,7 @@ public class SpyouMpvPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         case "pipStart": p.pip?.start(); result(nil)
         case "pipStop": p.pip?.stop(); result(nil)
         case "pipAuto": p.pip?.setAutomatic((a["on"] as? Bool) ?? false); result(nil)
+        case "debugGpuLoss": p.simulateGpuLoss(); result(nil) // for tests: act as if the GPU was lost
         case "dispose": p.release(); players[id] = nil; result(nil)
         default: result(FlutterMethodNotImplemented)
         }
