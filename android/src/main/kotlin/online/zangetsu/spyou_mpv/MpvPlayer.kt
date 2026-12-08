@@ -1,0 +1,234 @@
+package online.zangetsu.spyou_mpv
+
+import android.content.Context
+import android.graphics.SurfaceTexture
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import android.view.SurfaceControl
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.TextureView
+import android.widget.FrameLayout
+import `is`.xyz.mpv.MPV
+import `is`.xyz.mpv.MPVNode
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * One libmpv instance plus the Android surface it draws on.
+ *
+ * Every mpv call runs on this player's own single thread, so the UI thread never
+ * blocks on libmpv. Events go back to Dart through [emit] on the main thread.
+ */
+internal class MpvPlayer(
+    private val context: Context,
+    val id: Int,
+    private val options: Map<String, String>,
+    private val emit: (Map<String, Any?>) -> Unit,
+) {
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "SpyouMpv-$id").apply { isDaemon = true }
+    }
+    private val released = AtomicBoolean(false)
+    private val mpv = MPV(context)
+    private var surfaceAttached = false
+    private var host: Host? = null
+
+    private val observed = mapOf(
+        "pause" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+        "paused-for-cache" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+        "core-idle" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+        "eof-reached" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+        "seeking" to MPV.mpvFormat.MPV_FORMAT_FLAG,
+        "duration" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+        "time-pos" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+        "video-params/w" to MPV.mpvFormat.MPV_FORMAT_INT64,
+        "video-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
+        "hwdec-current" to MPV.mpvFormat.MPV_FORMAT_STRING,
+        "video-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
+    )
+
+    init {
+        // mpv's TLS needs a CA file; the library ships one as an asset.
+        val ca = File(context.filesDir, "cacert.pem")
+        if (!ca.exists()) {
+            runCatching { context.assets.open("cacert.pem").use { i -> ca.outputStream().use { i.copyTo(it) } } }
+        }
+        mpv.setConfigDir(context.filesDir.path)
+        mpv.setCacheDir(context.cacheDir.path)
+        // Defaults first, caller's options last so they win.
+        mpv.setOptionString("vo", "gpu-next")
+        mpv.setOptionString("hwdec", "auto")
+        mpv.setOptionString("tls-verify", "yes")
+        mpv.setOptionString("tls-ca-file", ca.path)
+        mpv.setOptionString("ytdl", "no")
+        mpv.setOptionString("msg-level", "all=warn")
+        options.forEach { (k, v) ->
+            if (k == "profile") mpv.command("apply-profile", v) else mpv.setOptionString(k, v)
+        }
+        // Keep the core alive after an error so the next loadfile still works.
+        mpv.setOptionString("idle", "yes")
+        mpv.setOptionString("force-window", "no")
+        mpv.addObserver(Observer())
+        observed.forEach { (name, fmt) -> mpv.observeProperty(name, fmt) }
+    }
+
+    private fun voName() = options["vo"] ?: "gpu-next"
+
+    fun exec(block: () -> Unit) {
+        if (released.get()) return
+        runCatching { worker.execute { if (!released.get()) runCatching(block).onFailure { Log.w(TAG, "mpv call failed", it) } } }
+    }
+
+    fun <T> call(block: () -> T?): T? {
+        if (released.get()) return null
+        return runCatching { worker.submit<T?> { block() }.get() }.getOrNull()
+    }
+
+    fun open(url: String, startSeconds: Double?, play: Boolean) = exec {
+        // Per-file headers etc. are set as options before loadfile by the caller.
+        if (startSeconds != null && startSeconds > 0) {
+            mpv.command("loadfile", url, "replace", "-1", "start=+%.3f".format(java.util.Locale.US, startSeconds))
+        } else {
+            mpv.command("loadfile", url, "replace")
+        }
+        mpv.setPropertyBoolean("pause", !play)
+    }
+
+    fun setPause(pause: Boolean) = exec { mpv.setPropertyBoolean("pause", pause) }
+    fun seek(seconds: Double) = exec { mpv.command("seek", "%.3f".format(java.util.Locale.US, seconds), "absolute+exact") }
+    fun setProperty(name: String, value: String) = exec { mpv.setPropertyString(name, value) }
+    fun getProperty(name: String): String? = call { mpv.getPropertyString(name) }
+    fun command(args: List<String>) = exec { mpv.command(*args.toTypedArray()) }
+    fun setOption(name: String, value: String) = exec { mpv.setOptionString(name, value) }
+
+    // ---- surface -----------------------------------------------------------
+
+    fun createHost(): FrameLayout = Host(context).also { host = it }
+
+    fun detachHost() {
+        host = null
+        exec { detachSurfaceNow() }
+    }
+
+    private fun attach(surface: Surface) = exec {
+        mpv.attachSurface(surface)
+        surfaceAttached = true
+        mpv.setOptionString("force-window", "yes")
+        mpv.setPropertyString("vo", voName())
+    }
+
+    private fun resize(w: Int, h: Int) = exec { mpv.setPropertyString("android-surface-size", "${w}x$h") }
+
+    private fun detachSurfaceNow() {
+        if (!surfaceAttached) return
+        surfaceAttached = false
+        runCatching {
+            try {
+                mpv.setPropertyString("vo", "null")
+                mpv.setPropertyString("force-window", "no")
+            } finally {
+                mpv.detachSurface()
+            }
+        }
+    }
+
+    private inner class Host(context: Context) : FrameLayout(context) {
+        init {
+            addView(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) surfaceView() else textureView())
+        }
+
+        // API 29+: draw into our own SurfaceControl layer so the video goes straight
+        // to the compositor instead of through an extra copy.
+        private fun surfaceView() = SurfaceView(context).apply {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                private lateinit var layer: SurfaceControl
+                private lateinit var output: Surface
+
+                override fun surfaceCreated(h: SurfaceHolder) {
+                    val f = h.surfaceFrame
+                    layer = SurfaceControl.Builder()
+                        .setName("spyou-mpv video")
+                        .setParent(surfaceControl)
+                        .setBufferSize(f.width(), f.height())
+                        .build()
+                    output = Surface(layer)
+                    SurfaceControl.Transaction().use { it.setLayer(layer, 1).setVisibility(layer, true).apply() }
+                    attach(output)
+                }
+
+                override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
+                    SurfaceControl.Transaction().use { it.setBufferSize(layer, w, hh).apply() }
+                    resize(w, hh)
+                }
+
+                override fun surfaceDestroyed(h: SurfaceHolder) {
+                    val oldLayer = layer
+                    val oldOutput = output
+                    SurfaceControl.Transaction().use { it.reparent(oldLayer, null).apply() }
+                    exec { detachSurfaceNow() }
+                    oldOutput.release()
+                    oldLayer.release()
+                }
+            })
+        }
+
+        private fun textureView() = TextureView(context).apply {
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                private lateinit var output: Surface
+                override fun onSurfaceTextureAvailable(t: SurfaceTexture, w: Int, h: Int) {
+                    output = Surface(t); attach(output); resize(w, h)
+                }
+                override fun onSurfaceTextureSizeChanged(t: SurfaceTexture, w: Int, h: Int) = resize(w, h)
+                override fun onSurfaceTextureDestroyed(t: SurfaceTexture): Boolean {
+                    val o = output
+                    exec { detachSurfaceNow() }
+                    o.release(); t.release()
+                    return false
+                }
+                override fun onSurfaceTextureUpdated(t: SurfaceTexture) = Unit
+            }
+        }
+    }
+
+    // ---- events ------------------------------------------------------------
+
+    private fun send(event: String, name: String? = null, value: Any? = null) {
+        if (released.get()) return
+        main.post { emit(mapOf("id" to id, "event" to event, "name" to name, "value" to value)) }
+    }
+
+    private inner class Observer : MPV.EventObserver {
+        override fun eventProperty(property: String) = send("property", property, null)
+        override fun eventProperty(property: String, value: Long) = send("property", property, value)
+        override fun eventProperty(property: String, value: Boolean) = send("property", property, value)
+        override fun eventProperty(property: String, value: String) = send("property", property, value)
+        override fun eventProperty(property: String, value: Double) = send("property", property, value)
+        override fun eventProperty(property: String, value: MPVNode) = Unit
+        override fun event(eventId: Int, data: MPVNode) {
+            when (eventId) {
+                MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> send("file-loaded")
+                MPV.mpvEvent.MPV_EVENT_END_FILE -> send("end-file", value = data.toString())
+            }
+        }
+    }
+
+    fun release() {
+        if (!released.compareAndSet(false, true)) return
+        // Runs on the worker so it queues behind any in-flight mpv call.
+        runCatching {
+            worker.execute {
+                detachSurfaceNow()
+                runCatching { mpv.close() }
+                worker.shutdown()
+            }
+        }
+    }
+
+    private companion object { const val TAG = "SpyouMpv" }
+}
