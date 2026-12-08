@@ -21,6 +21,10 @@ let package = Package(
             dependencies: [
                 .product(name: "FlutterFramework", package: "FlutterFramework"),
                 .product(name: "MPVKit", package: "MPVKit"),
+            ],
+            resources: [
+                // Noto Sans (SIL OFL), the subtitle font libass falls back to.
+                .copy("Fonts"),
             ]
         )
     ]

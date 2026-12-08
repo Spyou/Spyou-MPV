@@ -89,6 +89,9 @@ class MpvPlayer {
   Duration bufferedTo = Duration.zero; // how far ahead is cached
   double speed = 1.0;
   int networkSpeedBytesPerSecond = 0; // download speed, from mpv's cache
+  int bufferingPercent = 100; // cache fill while buffering
+  String? audioCodec;
+  String subtitleAss = ''; // current subtitle line with ASS tags, for styled app-drawn subtitles
   String subtitleText = ''; // current subtitle line, for app-drawn subtitles
   List<MpvTrack> tracks = const [];
   List<MpvChapter> chapters = const [];
@@ -145,6 +148,12 @@ class MpvPlayer {
           subtitleText = (v as String?) ?? '';
         case 'speed':
           if (v is double) speed = v;
+        case 'cache-buffering-state':
+          if (v is num) bufferingPercent = v.toInt();
+        case 'audio-codec':
+          audioCodec = v as String?;
+        case 'sub-text/ass':
+          subtitleAss = (v as String?) ?? '';
         case 'cache-speed':
           if (v is num) networkSpeedBytesPerSecond = v.toInt();
         case 'demuxer-cache-time':

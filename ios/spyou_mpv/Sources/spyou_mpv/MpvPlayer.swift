@@ -45,6 +45,9 @@ final class MpvPlayer {
         ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
         ("speed", MPV_FORMAT_DOUBLE),
         ("cache-speed", MPV_FORMAT_INT64),
+        ("cache-buffering-state", MPV_FORMAT_INT64),
+        ("audio-codec", MPV_FORMAT_STRING),
+        ("sub-text/ass", MPV_FORMAT_STRING),
         ("track-list", MPV_FORMAT_NODE),
         ("chapter-list", MPV_FORMAT_NODE),
     ]
@@ -77,28 +80,58 @@ final class MpvPlayer {
         var layer = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
         mpv_set_option(ctx, "wid", MPV_FORMAT_INT64, &layer)
 
-        let defaults: [(String, String)] = [
+        // Phones with under 2 GB free get smaller caches and cheaper scaling.
+        let lowMemory = os_proc_available_memory() < 2 * 1024 * 1024 * 1024
+        let mb = 1024 * 1024
+        var defaults: [(String, String)] = [
             ("vo", "gpu-next"),
             ("gpu-api", "vulkan"),
             ("gpu-context", "moltenvk"),
             ("hwdec", "videotoolbox"),
             ("hwdec-software-fallback", "300"),
-            ("ao", "audiounit"),
+            ("hwdec-extra-frames", lowMemory ? "1" : "3"),
             ("vulkan-swap-mode", "fifo"),
             ("vulkan-queue-count", "1"),
             ("vulkan-async-compute", "no"),
             ("vulkan-async-transfer", "no"),
+            ("ao", "audiounit"),
+            ("audio-exclusive", "yes"),
+            ("audio-channels", "auto"),
+            ("audio-fallback-to-null", "yes"),
+            ("volume-max", "200"),
+            ("volume", "100"),
+            ("volume-gain-max", "12"),
+            ("volume-gain", "0"),
+            ("video-rotate", "no"),
+            ("target-colorspace-hint", "yes"),
+            ("tone-mapping", "auto"),
+            ("hdr-compute-peak", "yes"),
+            ("subs-match-os-language", "yes"),
+            ("subs-fallback", "yes"),
+            ("sub-ass-override", "no"),
+            ("demuxer-max-bytes", "\((lowMemory ? 32 : 64) * mb)"),
+            ("demuxer-max-back-bytes", "\((lowMemory ? 8 : 32) * mb)"),
+            ("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]"),
             ("ytdl", "no"),
             ("msg-level", "all=warn"),
             ("idle", "yes"),
             ("keep-open", "yes"),
         ]
-        for (k, v) in defaults { mpv_set_option_string(ctx, k, v) }
+        if lowMemory {
+            defaults += [("linear-downscaling", "no"), ("correct-downscaling", "no"), ("dscale", "bilinear")]
+        }
+        for (k, v) in defaults { opt(ctx, k, v) }
+        if let font = Bundle.module.url(forResource: "NotoSans-Regular", withExtension: "ttf", subdirectory: "Fonts") {
+            opt(ctx, "sub-fonts-dir", font.deletingLastPathComponent().path)
+            opt(ctx, "sub-font", "Noto Sans")
+        } else {
+            NSLog("[spyou_mpv] bundled subtitle font is missing")
+        }
         for (k, v) in options {
             switch k {
             case "voFallback", "pip": break // plugin options, not mpv ones
             case "profile": command(["apply-profile", v])
-            default: mpv_set_option_string(ctx, k, v)
+            default: opt(ctx, k, v)
             }
         }
 
@@ -110,6 +143,14 @@ final class MpvPlayer {
             let me = Unmanaged<MpvPlayer>.fromOpaque(raw).takeUnretainedValue()
             me.queue.async { me.drainEvents() }
         }, Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    /// Set an mpv option and log it if mpv refuses.
+    private func opt(_ ctx: OpaquePointer, _ name: String, _ value: String) {
+        let status = mpv_set_option_string(ctx, name, value)
+        if status < 0 {
+            NSLog("[spyou_mpv] mpv option rejected: %@=%@ (%@)", name, value, String(cString: mpv_error_string(status)))
+        }
     }
 
     // MARK: public calls

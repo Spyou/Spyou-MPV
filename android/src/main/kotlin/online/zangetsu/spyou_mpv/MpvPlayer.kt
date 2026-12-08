@@ -55,6 +55,9 @@ internal class MpvPlayer(
         "demuxer-cache-time" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
         "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
         "cache-speed" to MPV.mpvFormat.MPV_FORMAT_INT64,
+        "cache-buffering-state" to MPV.mpvFormat.MPV_FORMAT_INT64,
+        "audio-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
+        "sub-text/ass" to MPV.mpvFormat.MPV_FORMAT_STRING,
         "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
         "chapter-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
     )
@@ -72,20 +75,42 @@ internal class MpvPlayer(
         if (!ca.exists()) {
             runCatching { context.assets.open("cacert.pem").use { i -> ca.outputStream().use { i.copyTo(it) } } }
         }
+        // libmpv looks for subfont.ttf in its config dir to draw subtitles (Android has
+        // no system font config); the library ships one as an asset.
+        val subfont = File(context.filesDir, "subfont.ttf")
+        if (!subfont.exists()) {
+            runCatching { context.assets.open("subfont.ttf").use { i -> subfont.outputStream().use { i.copyTo(it) } } }
+        }
         mpv.setConfigDir(context.filesDir.path)
         mpv.setCacheDir(context.cacheDir.path)
+        // mpv's own `fast` preset (cheaper scaling and dithering) suits phones. Pass
+        // options["profile"] to use another one, or "none" to skip it.
+        val profile = options["profile"] ?: "fast"
+        if (profile != "none") mpv.command("apply-profile", profile)
+
         // Defaults first, caller's options last so they win.
-        mpv.setOptionString("vo", "gpu-next")
-        mpv.setOptionString("hwdec", "auto")
-        mpv.setOptionString("tls-verify", "yes")
-        mpv.setOptionString("tls-ca-file", ca.path)
-        mpv.setOptionString("ytdl", "no")
-        mpv.setOptionString("msg-level", "all=warn")
+        val cacheBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) 64 * 1024 * 1024 else 32 * 1024 * 1024
+        opt("vo", "gpu-next")
+        opt("hwdec", "auto")
+        opt("tls-verify", "yes")
+        opt("tls-ca-file", ca.path)
+        opt("ytdl", "no")
+        opt("msg-level", "all=warn")
+        opt("demuxer-max-bytes", "$cacheBytes")
+        opt("demuxer-max-back-bytes", "$cacheBytes")
+        // Only these protocols may be opened by playlists and sub-requests.
+        opt("demuxer-lavf-o", "protocol_whitelist=[file,crypto,data,http,https,tcp,tls]")
+        opt("volume-max", "400")
+        opt("vd-lavc-film-grain", "cpu")
+        opt("sub-use-margins", "yes")
+        opt("sub-ass-force-margins", "no")
+        opt("sub-margin-y", "24")
+        opt("sub-margin-x", "24")
+        opt("sub-ass-override", "no")
         options.forEach { (k, v) ->
             when (k) {
-                "voFallback", "pip" -> Unit // plugin options, not mpv ones
-                "profile" -> mpv.command("apply-profile", v)
-                else -> mpv.setOptionString(k, v)
+                "voFallback", "pip", "profile" -> Unit // plugin options, handled above or elsewhere
+                else -> opt(k, v)
             }
         }
         // Keep the core alive after an error so the next loadfile still works.
@@ -97,6 +122,12 @@ internal class MpvPlayer(
 
     @Volatile private var currentVo = options["vo"] ?: "gpu-next"
     private fun voName() = currentVo
+
+    /** Set an mpv option and say so in the log if mpv refuses it. */
+    private fun opt(name: String, value: String) {
+        val status = mpv.setOptionString(name, value)
+        if (status < 0) Log.w(TAG, "mpv option rejected: $name=$value (status $status)")
+    }
 
     fun exec(block: () -> Unit) {
         if (released.get()) return
