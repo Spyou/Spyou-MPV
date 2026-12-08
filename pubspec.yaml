@@ -1,7 +1,9 @@
 name: spyou_mpv
-description: "mpv video player for Flutter (Android first). SurfaceView + libmpv, one small Dart API."
+description: "Native libmpv video player for Flutter on Android and iOS, with one small Dart API (tracks, subtitles, HLS, headers, Picture in Picture on iOS)."
 version: 0.0.1
-homepage:
+homepage: https://github.com/Spyou/Spyou-MPV
+repository: https://github.com/Spyou/Spyou-MPV
+issue_tracker: https://github.com/Spyou/Spyou-MPV/issues
 
 environment:
   sdk: ^3.12.2
