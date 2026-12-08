@@ -250,7 +250,10 @@ internal class MpvPlayer(
 
     private inner class Host(context: Context) : FrameLayout(context) {
         init {
-            addView(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) surfaceView() else textureView())
+            // A TextureView, hosted as a texture-layer platform view. The SurfaceView route
+            // needs hybrid composition, which stalled Flutter's own drawing in apps with
+            // a busy screen on top of the video (frozen controls while mpv kept playing).
+            addView(textureView())
         }
 
         // API 29+: draw into our own SurfaceControl layer so the video goes straight

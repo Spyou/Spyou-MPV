@@ -327,7 +327,7 @@ class MpvView extends StatelessWidget {
         hitTestBehavior: PlatformViewHitTestBehavior.transparent,
       ),
       onCreatePlatformView: (params) {
-        return PlatformViewsService.initExpensiveAndroidView(
+        return PlatformViewsService.initSurfaceAndroidView(
           id: params.id,
           viewType: 'spyou_mpv/view',
           layoutDirection: TextDirection.ltr,
