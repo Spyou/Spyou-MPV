@@ -8,7 +8,7 @@ This plugin bundles or depends on the following. Their licences apply to their c
 | [FFmpeg](https://ffmpeg.org) | demuxing and decoding, built `--enable-gpl --enable-version3` | GPL-3.0-or-later |
 | [mpv-android-lib](https://github.com/abdallahmehiz/mpv-android) | Android JNI wrapper around libmpv | MIT |
 | [MPVKit](https://github.com/mpvkit/MPVKit) | iOS build of mpv + FFmpeg (SwiftPM) | LGPL-3.0 |
-| MPVKit fork `luqmanfadlli/MPVKit`, release `0.41.0-n8.1.2-nuvio.7` | the iOS binary we link: MPVKit plus a libmpv patch that hands decoded frames to the app for Picture in Picture | LGPL-3.0 |
+| MPVKit fork [`luqmanfadlli/MPVKit`](https://github.com/luqmanfadlli/MPVKit) (exact release pinned in `ios/spyou_mpv/Package.swift`) | the iOS binary we link: MPVKit plus a libmpv patch that hands decoded frames to the app for Picture in Picture | LGPL-3.0 |
 | dav1d, mbedTLS, libxml2 | linked into the FFmpeg/mpv build above | BSD-2-Clause, Apache-2.0, MIT |
 
 Because the bundled mpv and FFmpeg are GPL builds, this plugin and any app that
