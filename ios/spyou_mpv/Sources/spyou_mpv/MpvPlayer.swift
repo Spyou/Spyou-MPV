@@ -211,6 +211,11 @@ final class MpvPlayer {
         queue.async { if let m = self.mpv { mpv_set_option_string(m, name, value) } }
     }
     func run(_ args: [String]) {
+        #if targetEnvironment(simulator)
+        // The simulator's fake Metal driver can't allocate the buffer a frame read-back
+        // needs, and that aborts the whole app. Real devices are fine.
+        if let first = args.first, first.hasPrefix("screenshot") { return }
+        #endif
         queue.async {
             if let first = args.first, first == "sub-add" || first == "audio-add" { self.rememberedCommands.append(args) }
             self.command(args)
