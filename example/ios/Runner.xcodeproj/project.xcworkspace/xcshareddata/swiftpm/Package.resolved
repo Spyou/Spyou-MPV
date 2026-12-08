@@ -1,0 +1,14 @@
+{
+  "pins" : [
+    {
+      "identity" : "mpvkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/luqmanfadlli/MPVKit.git",
+      "state" : {
+        "revision" : "033c250af00d917860f486a1e01b3d9cdca0703d",
+        "version" : "0.41.0-n8.1.2-nuvio.7"
+      }
+    }
+  ],
+  "version" : 2
+}

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:spyou_mpv/spyou_mpv.dart';
 
@@ -16,17 +17,26 @@ class Harness extends StatefulWidget {
 class _HarnessState extends State<Harness> {
   final _url = TextEditingController(text: 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8');
   String _vo = 'gpu-next';
-  String _hwdec = 'auto';
+  // iOS wants VideoToolbox; 'auto' there falls back to software decode.
+  String _hwdec = defaultTargetPlatform == TargetPlatform.iOS ? 'videotoolbox' : 'auto';
   MpvPlayer? _p;
   String _stats = '';
   Timer? _timer;
+
+  @override
+  void initState() {
+    super.initState();
+    // `flutter run --dart-define=AUTOLOAD=true` loads on start, for scripted runs.
+    if (const bool.fromEnvironment('AUTOLOAD')) WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
 
   Future<void> _load() async {
     _timer?.cancel();
     await _p?.dispose();
     setState(() => _p = null);
-    final p = await MpvPlayer.create(options: {'vo': _vo, 'hwdec': _hwdec});
+    final p = await MpvPlayer.create(options: {'vo': _vo, 'hwdec': _hwdec, 'pip': 'true'});
     setState(() => _p = p);
+    await p.setAutoPip(true);
     await p.open(_url.text.trim());
     _timer = Timer.periodic(const Duration(seconds: 1), (_) async {
       final drops = await p.getProperty('frame-drop-count');
@@ -64,7 +74,7 @@ class _HarnessState extends State<Harness> {
           padding: const EdgeInsets.symmetric(horizontal: 8),
           child: TextField(controller: _url, decoration: const InputDecoration(labelText: 'URL or /sdcard path')),
         ),
-        Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
+        Wrap(alignment: WrapAlignment.spaceEvenly, crossAxisAlignment: WrapCrossAlignment.center, children: [
           DropdownButton<String>(
             value: _vo,
             items: const ['gpu-next', 'gpu'].map((e) => DropdownMenuItem(value: e, child: Text('vo $e'))).toList(),
@@ -72,7 +82,9 @@ class _HarnessState extends State<Harness> {
           ),
           DropdownButton<String>(
             value: _hwdec,
-            items: const ['auto', 'auto-safe', 'mediacodec', 'mediacodec-copy', 'no']
+            items: (defaultTargetPlatform == TargetPlatform.iOS
+                    ? const ['videotoolbox', 'videotoolbox-copy', 'auto', 'no']
+                    : const ['auto', 'auto-safe', 'mediacodec', 'mediacodec-copy', 'no'])
                 .map((e) => DropdownMenuItem(value: e, child: Text('hwdec $e')))
                 .toList(),
             onChanged: (v) => setState(() => _hwdec = v!),
@@ -82,6 +94,7 @@ class _HarnessState extends State<Harness> {
         Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
           IconButton(onPressed: () => p?.play(), icon: const Icon(Icons.play_arrow)),
           IconButton(onPressed: () => p?.pause(), icon: const Icon(Icons.pause)),
+          IconButton(onPressed: () => p?.startPip(), icon: const Icon(Icons.picture_in_picture_alt)),
           IconButton(
             onPressed: () => p?.seek(p.position + const Duration(seconds: 10)),
             icon: const Icon(Icons.forward_10),

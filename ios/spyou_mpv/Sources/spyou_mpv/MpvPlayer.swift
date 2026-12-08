@@ -1,0 +1,297 @@
+import Foundation
+import UIKit
+import QuartzCore
+import Libmpv
+
+/// One libmpv instance drawing into a CAMetalLayer (Vulkan on MoltenVK).
+/// Every mpv call runs on this player's own serial queue.
+final class MpvPlayer {
+    let id: Int
+    let metalLayer = MpvMetalLayer()
+    /// Picture in Picture, only created when the `pip` option is "true".
+    private(set) var pip: MpvPip?
+    private let pauseLock = NSLock()
+    private var pausedFlag = true
+    var isPaused: Bool { pauseLock.lock(); defer { pauseLock.unlock() }; return pausedFlag }
+
+    private let options: [String: String]
+    private let emit: ([String: Any?]) -> Void
+    private let queue: DispatchQueue
+    private var mpv: OpaquePointer?
+    private var destroyed = false
+
+    // Retry state for the vo fallback.
+    private var currentVo: String
+    private var fileLoaded = false
+    private var fellBack = false
+    private var lastUrl: String?
+    private var lastStart: Double?
+    private var lastPlay = true
+    private var observers: [NSObjectProtocol] = []
+
+    private static let observed: [(String, mpv_format)] = [
+        ("pause", MPV_FORMAT_FLAG),
+        ("paused-for-cache", MPV_FORMAT_FLAG),
+        ("core-idle", MPV_FORMAT_FLAG),
+        ("eof-reached", MPV_FORMAT_FLAG),
+        ("seeking", MPV_FORMAT_FLAG),
+        ("duration", MPV_FORMAT_DOUBLE),
+        ("time-pos", MPV_FORMAT_DOUBLE),
+        ("video-params/w", MPV_FORMAT_INT64),
+        ("video-params/h", MPV_FORMAT_INT64),
+        ("hwdec-current", MPV_FORMAT_STRING),
+        ("video-codec", MPV_FORMAT_STRING),
+        ("sub-text", MPV_FORMAT_STRING),
+        ("demuxer-cache-time", MPV_FORMAT_DOUBLE),
+        ("speed", MPV_FORMAT_DOUBLE),
+        ("cache-speed", MPV_FORMAT_INT64),
+        ("track-list", MPV_FORMAT_NODE),
+        ("chapter-list", MPV_FORMAT_NODE),
+    ]
+
+    init(id: Int, options: [String: String], emit: @escaping ([String: Any?]) -> Void) {
+        self.id = id
+        self.options = options
+        self.emit = emit
+        self.queue = DispatchQueue(label: "spyou-mpv-\(id)")
+        self.currentVo = options["vo"] ?? "gpu-next"
+
+        metalLayer.contentsGravity = .resize
+        metalLayer.framebufferOnly = true
+        metalLayer.backgroundColor = UIColor.black.cgColor
+        if #available(iOS 16.0, *) { metalLayer.wantsExtendedDynamicRangeContent = true }
+        metalLayer.anchorPoint = .zero
+
+        queue.sync { self.setup() }
+        if options["pip"] == "true" { pip = MpvPip(player: self, metalLayer: metalLayer) }
+        watchLifecycle()
+    }
+
+    // MARK: setup
+
+    private func setup() {
+        guard let ctx = mpv_create() else { return }
+        mpv = ctx
+
+        // The layer pointer is how mpv finds where to draw.
+        var layer = Int64(Int(bitPattern: Unmanaged.passUnretained(metalLayer).toOpaque()))
+        mpv_set_option(ctx, "wid", MPV_FORMAT_INT64, &layer)
+
+        let defaults: [(String, String)] = [
+            ("vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("hwdec", "videotoolbox"),
+            ("hwdec-software-fallback", "300"),
+            ("ao", "audiounit"),
+            ("vulkan-swap-mode", "fifo"),
+            ("vulkan-queue-count", "1"),
+            ("vulkan-async-compute", "no"),
+            ("vulkan-async-transfer", "no"),
+            ("ytdl", "no"),
+            ("msg-level", "all=warn"),
+            ("idle", "yes"),
+            ("keep-open", "yes"),
+        ]
+        for (k, v) in defaults { mpv_set_option_string(ctx, k, v) }
+        for (k, v) in options {
+            switch k {
+            case "voFallback", "pip": break // plugin options, not mpv ones
+            case "profile": command(["apply-profile", v])
+            default: mpv_set_option_string(ctx, k, v)
+            }
+        }
+
+        mpv_initialize(ctx)
+        for (name, fmt) in Self.observed { mpv_observe_property(ctx, 0, name, fmt) }
+
+        mpv_set_wakeup_callback(ctx, { raw in
+            guard let raw else { return }
+            let me = Unmanaged<MpvPlayer>.fromOpaque(raw).takeUnretainedValue()
+            me.queue.async { me.drainEvents() }
+        }, Unmanaged.passUnretained(self).toOpaque())
+    }
+
+    // MARK: public calls
+
+    func open(url: String, start: Double?, play: Bool) {
+        queue.async {
+            self.fileLoaded = false
+            self.lastUrl = url; self.lastStart = start; self.lastPlay = play
+            self.loadNow(url: url, start: start, play: play)
+        }
+    }
+
+    private func loadNow(url: String, start: Double?, play: Bool) {
+        if let start, start > 0 {
+            command(["loadfile", url, "replace", "-1", String(format: "start=+%.3f", start)])
+        } else {
+            command(["loadfile", url, "replace"])
+        }
+        setString("pause", play ? "no" : "yes")
+    }
+
+    func setPause(_ pause: Bool) { queue.async { self.setString("pause", pause ? "yes" : "no") } }
+    func seek(_ seconds: Double) { queue.async { self.command(["seek", String(format: "%.3f", seconds), "absolute+exact"]) } }
+    func setProperty(_ name: String, _ value: String) { queue.async { self.setString(name, value) } }
+    func setOption(_ name: String, _ value: String) {
+        queue.async { if let m = self.mpv { mpv_set_option_string(m, name, value) } }
+    }
+    func run(_ args: [String]) { queue.async { self.command(args) } }
+    func getProperty(_ name: String) -> String? { queue.sync { self.getString(name) } }
+
+    func seekBy(_ seconds: Double) { queue.async { self.command(["seek", String(format: "%.3f", seconds), "relative"]) } }
+
+    func sendPip(_ state: String, detail: String? = nil) { send("pip", name: state, value: detail) }
+
+    func resize(bounds: CGRect, scale: CGFloat) {
+        pip?.displayLayer.frame = CGRect(origin: .zero, size: bounds.size)
+        metalLayer.contentsScale = scale
+        metalLayer.frame = CGRect(origin: .zero, size: bounds.size)
+        metalLayer.drawableSize = CGSize(width: bounds.width * scale, height: bounds.height * scale)
+    }
+
+    func release() {
+        pip?.tearDown()
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers.removeAll()
+        queue.async {
+            guard !self.destroyed, let m = self.mpv else { return }
+            self.destroyed = true
+            mpv_set_wakeup_callback(m, nil, nil)
+            mpv_terminate_destroy(m)
+            self.mpv = nil
+        }
+    }
+
+    // MARK: background / foreground
+    // The GPU can't render while the app is in the background; drop the video
+    // track there (audio keeps going) and bring it back on return.
+
+    private func watchLifecycle() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+            // Keep drawing if Picture in Picture is up or about to start by itself.
+            if let pip = self?.pip, pip.keepsPlaybackAlive || pip.startsAutomatically { return }
+            self?.queue.async { self?.setString("vid", "no") }
+        })
+        observers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async { self?.setString("vid", "auto") }
+        })
+    }
+
+    // MARK: mpv helpers (call on `queue`)
+
+    private func command(_ args: [String]) {
+        guard let m = mpv else { return }
+        var c: [UnsafePointer<CChar>?] = args.map { UnsafePointer(strdup($0)) }
+        c.append(nil)
+        defer { c.forEach { free(UnsafeMutablePointer(mutating: $0)) } }
+        mpv_command(m, &c)
+    }
+
+    private func setString(_ name: String, _ value: String) {
+        guard let m = mpv else { return }
+        mpv_set_property_string(m, name, value)
+    }
+
+    private func getString(_ name: String) -> String? {
+        guard let m = mpv, let c = mpv_get_property_string(m, name) else { return nil }
+        defer { mpv_free(c) }
+        return String(cString: c)
+    }
+
+    // MARK: events
+
+    private func send(_ event: String, name: String? = nil, value: Any? = nil) {
+        DispatchQueue.main.async { [id, emit] in
+            emit(["id": id, "event": event, "name": name, "value": value])
+        }
+    }
+
+    private func drainEvents() {
+        while let m = mpv {
+            let ev = mpv_wait_event(m, 0).pointee
+            if ev.event_id == MPV_EVENT_NONE { break }
+            switch ev.event_id {
+            case MPV_EVENT_PROPERTY_CHANGE: onProperty(ev)
+            case MPV_EVENT_FILE_LOADED:
+                fileLoaded = true
+                send("file-loaded")
+            case MPV_EVENT_END_FILE:
+                let e = ev.data.assumingMemoryBound(to: mpv_event_end_file.self).pointee
+                let reason: String
+                switch e.reason {
+                case MPV_END_FILE_REASON_EOF: reason = "eof"
+                case MPV_END_FILE_REASON_STOP: reason = "stop"
+                case MPV_END_FILE_REASON_ERROR: reason = "error"
+                case MPV_END_FILE_REASON_REDIRECT: reason = "redirect"
+                default: reason = "quit"
+                }
+                let err = e.error < 0 ? String(cString: mpv_error_string(e.error)) : nil
+                send("end-file", value: ["reason": reason, "error": err])
+                maybeFallBack(reason: reason)
+            case MPV_EVENT_SHUTDOWN: return
+            default: break
+            }
+        }
+    }
+
+    private func onProperty(_ ev: mpv_event) {
+        let p = ev.data.assumingMemoryBound(to: mpv_event_property.self).pointee
+        let name = String(cString: p.name)
+        guard let data = p.data else { send("property", name: name, value: nil); return }
+        switch p.format {
+        case MPV_FORMAT_FLAG:
+            let flag = data.assumingMemoryBound(to: Int32.self).pointee != 0
+            if name == "pause" { pauseLock.lock(); pausedFlag = flag; pauseLock.unlock() }
+            send("property", name: name, value: flag)
+        case MPV_FORMAT_INT64:
+            send("property", name: name, value: Int(data.assumingMemoryBound(to: Int64.self).pointee))
+        case MPV_FORMAT_DOUBLE:
+            send("property", name: name, value: data.assumingMemoryBound(to: Double.self).pointee)
+        case MPV_FORMAT_STRING:
+            let s = data.assumingMemoryBound(to: UnsafePointer<CChar>?.self).pointee.map { String(cString: $0) }
+            send("property", name: name, value: s)
+        case MPV_FORMAT_NODE:
+            let node = data.assumingMemoryBound(to: mpv_node.self).pointee
+            // Same shape as Android: tracks/chapters go to Dart as a JSON string.
+            if let obj = Self.nodeToAny(node),
+               let json = try? JSONSerialization.data(withJSONObject: obj),
+               let text = String(data: json, encoding: .utf8) {
+                send("property", name: name, value: text)
+            }
+        default: break
+        }
+    }
+
+    private static func nodeToAny(_ n: mpv_node) -> Any? {
+        switch n.format {
+        case MPV_FORMAT_STRING: return n.u.string.map { String(cString: $0) }
+        case MPV_FORMAT_FLAG: return n.u.flag != 0
+        case MPV_FORMAT_INT64: return n.u.int64
+        case MPV_FORMAT_DOUBLE: return n.u.double_
+        case MPV_FORMAT_NODE_ARRAY:
+            guard let l = n.u.list?.pointee, let v = l.values else { return [] }
+            return (0..<Int(l.num)).map { nodeToAny(v[$0]) ?? NSNull() }
+        case MPV_FORMAT_NODE_MAP:
+            guard let l = n.u.list?.pointee, let v = l.values, let k = l.keys else { return [:] }
+            var out: [String: Any] = [:]
+            for i in 0..<Int(l.num) { if let key = k[i] { out[String(cString: key)] = nodeToAny(v[i]) ?? NSNull() } }
+            return out
+        default: return nil
+        }
+    }
+
+    /// If the first load fails and the caller named a fallback `vo`, switch and
+    /// retry the same file once.
+    private func maybeFallBack(reason: String) {
+        guard let fallback = options["voFallback"], let url = lastUrl else { return }
+        if reason != "error" || fileLoaded || fellBack || fallback == currentVo { return }
+        fellBack = true
+        currentVo = fallback
+        send("vo-fallback", value: fallback)
+        setString("vo", fallback)
+        loadNow(url: url, start: lastStart, play: lastPlay)
+    }
+}

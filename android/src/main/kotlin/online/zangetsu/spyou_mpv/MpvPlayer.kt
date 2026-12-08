@@ -51,7 +51,20 @@ internal class MpvPlayer(
         "video-params/h" to MPV.mpvFormat.MPV_FORMAT_INT64,
         "hwdec-current" to MPV.mpvFormat.MPV_FORMAT_STRING,
         "video-codec" to MPV.mpvFormat.MPV_FORMAT_STRING,
+        "sub-text" to MPV.mpvFormat.MPV_FORMAT_STRING,
+        "demuxer-cache-time" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+        "speed" to MPV.mpvFormat.MPV_FORMAT_DOUBLE,
+        "cache-speed" to MPV.mpvFormat.MPV_FORMAT_INT64,
+        "track-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
+        "chapter-list" to MPV.mpvFormat.MPV_FORMAT_NODE,
     )
+
+    // Retry state for the vo fallback (see Observer.event).
+    @Volatile private var fileLoaded = false
+    @Volatile private var fellBack = false
+    private var lastUrl: String? = null
+    private var lastStart: Double? = null
+    private var lastPlay = true
 
     init {
         // mpv's TLS needs a CA file; the library ships one as an asset.
@@ -69,7 +82,11 @@ internal class MpvPlayer(
         mpv.setOptionString("ytdl", "no")
         mpv.setOptionString("msg-level", "all=warn")
         options.forEach { (k, v) ->
-            if (k == "profile") mpv.command("apply-profile", v) else mpv.setOptionString(k, v)
+            when (k) {
+                "voFallback", "pip" -> Unit // plugin options, not mpv ones
+                "profile" -> mpv.command("apply-profile", v)
+                else -> mpv.setOptionString(k, v)
+            }
         }
         // Keep the core alive after an error so the next loadfile still works.
         mpv.setOptionString("idle", "yes")
@@ -78,7 +95,8 @@ internal class MpvPlayer(
         observed.forEach { (name, fmt) -> mpv.observeProperty(name, fmt) }
     }
 
-    private fun voName() = options["vo"] ?: "gpu-next"
+    @Volatile private var currentVo = options["vo"] ?: "gpu-next"
+    private fun voName() = currentVo
 
     fun exec(block: () -> Unit) {
         if (released.get()) return
@@ -91,6 +109,8 @@ internal class MpvPlayer(
     }
 
     fun open(url: String, startSeconds: Double?, play: Boolean) = exec {
+        fileLoaded = false
+        lastUrl = url; lastStart = startSeconds; lastPlay = play
         // Per-file headers etc. are set as options before loadfile by the caller.
         if (startSeconds != null && startSeconds > 0) {
             mpv.command("loadfile", url, "replace", "-1", "start=+%.3f".format(java.util.Locale.US, startSeconds))
@@ -209,12 +229,35 @@ internal class MpvPlayer(
         override fun eventProperty(property: String, value: Boolean) = send("property", property, value)
         override fun eventProperty(property: String, value: String) = send("property", property, value)
         override fun eventProperty(property: String, value: Double) = send("property", property, value)
-        override fun eventProperty(property: String, value: MPVNode) = Unit
+        // track-list / chapter-list arrive as nodes; Dart parses the JSON.
+        override fun eventProperty(property: String, value: MPVNode) = send("property", property, value.toJson())
         override fun event(eventId: Int, data: MPVNode) {
             when (eventId) {
-                MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> send("file-loaded")
-                MPV.mpvEvent.MPV_EVENT_END_FILE -> send("end-file", value = data.toString())
+                MPV.mpvEvent.MPV_EVENT_FILE_LOADED -> { fileLoaded = true; send("file-loaded") }
+                MPV.mpvEvent.MPV_EVENT_END_FILE -> {
+                    val reason = data["reason"]?.asString() ?: "unknown"
+                    val error = data["file_error"]?.asString()
+                    send("end-file", value = mapOf("reason" to reason, "error" to error))
+                    maybeFallBack(reason)
+                }
             }
+        }
+    }
+
+    /**
+     * Some devices can't run gpu-next. If the first load fails with an error and
+     * the caller named a fallback `vo`, switch to it and retry the same file once.
+     */
+    private fun maybeFallBack(reason: String) {
+        val fallback = options["voFallback"] ?: return
+        val url = lastUrl ?: return
+        if (reason != "error" || fileLoaded || fellBack || fallback == voName()) return
+        fellBack = true
+        currentVo = fallback
+        send("vo-fallback", value = fallback)
+        exec {
+            mpv.setPropertyString("vo", fallback)
+            open(url, lastStart, lastPlay)
         }
     }
 

@@ -8,6 +8,8 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
@@ -26,6 +28,50 @@ class MpvEvent {
   final Object? value;
 }
 
+/// One audio, video or subtitle track from mpv's `track-list`.
+class MpvTrack {
+  const MpvTrack({
+    required this.id,
+    required this.type,
+    this.lang,
+    this.title,
+    this.codec,
+    this.selected = false,
+    this.external = false,
+  });
+
+  final int id; // pass to selectAudio / selectSubtitle
+  final String type; // video | audio | sub
+  final String? lang;
+  final String? title;
+  final String? codec;
+  final bool selected;
+  final bool external;
+
+  factory MpvTrack.fromJson(Map<String, dynamic> j) => MpvTrack(
+        id: (j['id'] as num).toInt(),
+        type: j['type'] as String,
+        lang: j['lang'] as String?,
+        title: j['title'] as String?,
+        codec: j['codec'] as String?,
+        selected: j['selected'] == true,
+        external: j['external'] == true,
+      );
+}
+
+/// How the picture fills its box.
+enum MpvResizeMode {
+  fit, // whole picture, black bars
+  fill, // crop to fill
+  stretch, // ignore aspect ratio
+}
+
+class MpvChapter {
+  const MpvChapter(this.title, this.time);
+  final String title;
+  final Duration time;
+}
+
 class MpvPlayer {
   MpvPlayer._(this.id);
 
@@ -40,6 +86,19 @@ class MpvPlayer {
   String? videoCodec;
   int videoWidth = 0;
   int videoHeight = 0;
+  Duration bufferedTo = Duration.zero; // how far ahead is cached
+  double speed = 1.0;
+  int networkSpeedBytesPerSecond = 0; // download speed, from mpv's cache
+  String subtitleText = ''; // current subtitle line, for app-drawn subtitles
+  List<MpvTrack> tracks = const [];
+  List<MpvChapter> chapters = const [];
+
+  /// True while Picture in Picture is showing (iOS, with the `pip` option on).
+  bool pipActive = false;
+
+  /// Set when the file failed to load (and no fallback rescued it).
+  String? error;
+  bool fileLoaded = false;
 
   final _controller = StreamController<MpvEvent>.broadcast();
   Stream<MpvEvent> get events => _controller.stream;
@@ -82,14 +141,51 @@ class MpvPlayer {
           if (v is int) videoWidth = v;
         case 'video-params/h':
           if (v is int) videoHeight = v;
+        case 'sub-text':
+          subtitleText = (v as String?) ?? '';
+        case 'speed':
+          if (v is double) speed = v;
+        case 'cache-speed':
+          if (v is num) networkSpeedBytesPerSecond = v.toInt();
+        case 'demuxer-cache-time':
+          if (v is double) bufferedTo = Duration(milliseconds: (v * 1000).round());
+        case 'track-list':
+          if (v is String) {
+            tracks = [
+              for (final t in jsonDecode(v) as List)
+                MpvTrack.fromJson(Map<String, dynamic>.from(t as Map)),
+            ];
+          }
+        case 'chapter-list':
+          if (v is String) {
+            chapters = [
+              for (final c in jsonDecode(v) as List)
+                MpvChapter(
+                  ((c as Map)['title'] as String?) ?? '',
+                  Duration(milliseconds: (((c['time']) as num) * 1000).round()),
+                ),
+            ];
+          }
       }
+    } else if (e.event == 'pip') {
+      // name: started | stopped | restore | error
+      if (e.name == 'started') pipActive = true;
+      if (e.name == 'stopped' || e.name == 'error') pipActive = false;
+    } else if (e.event == 'file-loaded') {
+      fileLoaded = true;
+      error = null;
+    } else if (e.event == 'end-file') {
+      final m = e.value;
+      if (m is Map && m['reason'] == 'error') error = (m['error'] as String?) ?? 'playback error';
     }
     _controller.add(e);
   }
 
   /// [headers] is a comma-free list like `['User-Agent: x', 'Referer: y']`.
-  Future<void> open(String url, {Duration? start, bool play = true, List<String>? headers}) =>
-      _methods.invokeMethod('open', {
+  Future<void> open(String url, {Duration? start, bool play = true, List<String>? headers}) {
+    fileLoaded = false;
+    error = null;
+    return _methods.invokeMethod('open', {
         'id': id,
         'url': url,
         'start': start == null ? null : start.inMilliseconds / 1000,
@@ -97,6 +193,7 @@ class MpvPlayer {
         // mpv takes this as one comma-separated option.
         'headers': headers?.join(','),
       });
+  }
 
   Future<void> play() => _methods.invokeMethod('pause', {'id': id, 'pause': false});
   Future<void> pause() => _methods.invokeMethod('pause', {'id': id, 'pause': true});
@@ -111,6 +208,82 @@ class MpvPlayer {
   Future<void> command(List<String> args) =>
       _methods.invokeMethod('command', {'id': id, 'args': args});
 
+  // ---- Picture in Picture (iOS) -----------------------------------------------
+  // Create the player with options {'pip': 'true', 'hwdec': 'videotoolbox'}. Android
+  // PiP is done by the app's own Activity, so these are no-ops there.
+
+  Future<bool> isPipSupported() async =>
+      (await _methods.invokeMethod<bool>('pipSupported', {'id': id})) ?? false;
+  Future<void> startPip() => _methods.invokeMethod('pipStart', {'id': id});
+  Future<void> stopPip() => _methods.invokeMethod('pipStop', {'id': id});
+
+  /// Start PiP on its own when the app goes to the background.
+  Future<void> setAutoPip(bool on) => _methods.invokeMethod('pipAuto', {'id': id, 'on': on});
+
+  // ---- conveniences over setProperty / command ------------------------------
+
+  /// Zoom the picture. 1.0 is normal, 2.0 doubles the size (mpv wants a log2 value).
+  Future<void> setVideoZoom(double scale) =>
+      setProperty('video-zoom', '${math.log(scale.clamp(0.1, 10)) / math.ln2}');
+
+  Future<void> setResizeMode(MpvResizeMode mode) async {
+    await setProperty('keepaspect', mode == MpvResizeMode.stretch ? 'no' : 'yes');
+    await setProperty('panscan', mode == MpvResizeMode.fill ? '1.0' : '0.0');
+  }
+
+  /// Raw mpv audio filter chain (`af`). Empty string clears it.
+  Future<void> setAudioFilter(String chain) => setProperty('af', chain);
+
+  /// Evens out loud and quiet parts. Turn off with `false`.
+  Future<void> setNightMode(bool on) => setAudioFilter(
+        on ? 'lavfi=[acompressor=threshold=0.089:ratio=9:attack=200:release=1000:makeup=2]' : '',
+      );
+
+  /// Smooth motion by blending frames to the screen's refresh rate.
+  Future<void> setInterpolation(bool on) async {
+    await setProperty('interpolation', on ? 'yes' : 'no');
+    await setProperty('video-sync', on ? 'display-resample' : 'audio');
+  }
+
+  /// Codec, size, bitrate and decoder for an info panel. Values are null when mpv has none yet.
+  Future<Map<String, String?>> mediaInfo() async {
+    const names = [
+      'file-format', 'video-codec', 'audio-codec', 'hwdec-current', 'container-fps',
+      'video-params/w', 'video-params/h', 'video-bitrate', 'audio-bitrate', 'audio-params/hr-channels',
+    ];
+    final values = await Future.wait(names.map(getProperty));
+    return {for (var i = 0; i < names.length; i++) names[i]: values[i]};
+  }
+
+  /// Pick an audio track by [MpvTrack.id].
+  Future<void> selectAudio(int id) => setProperty('aid', '$id');
+
+  /// Pick a subtitle track by [MpvTrack.id]; null turns subtitles off.
+  Future<void> selectSubtitle(int? id) => setProperty('sid', id == null ? 'no' : '$id');
+
+  /// Load an external subtitle file or URL and select it.
+  Future<void> addSubtitle(String urlOrPath, {String? title, String? lang}) =>
+      command(['sub-add', urlOrPath, 'select', title ?? '', ?lang]);
+
+  Future<void> addAudio(String urlOrPath) => command(['audio-add', urlOrPath, 'auto']);
+
+  Future<void> setSpeed(double v) => setProperty('speed', '$v');
+
+  /// 0-100 normally; the core allows up to [volume-max] (set it via options).
+  Future<void> setVolume(double v) => setProperty('volume', '$v');
+  Future<void> setMuted(bool m) => setProperty('mute', m ? 'yes' : 'no');
+
+  /// Audio/subtitle sync. Positive delays the track.
+  Future<void> setAudioDelay(Duration d) => setProperty('audio-delay', '${d.inMilliseconds / 1000}');
+  Future<void> setSubtitleDelay(Duration d) => setProperty('sub-delay', '${d.inMilliseconds / 1000}');
+
+  /// GLSL shaders (e.g. Anime4K) by file path. Empty list clears them.
+  Future<void> setShaders(List<String> paths) =>
+      command(['change-list', 'glsl-shaders', 'set', paths.join(':')]);
+
+  /// Hide mpv's own subtitle drawing when the app renders [subtitleText] itself.
+  Future<void> setSubtitleVisible(bool v) => setProperty('sub-visibility', v ? 'yes' : 'no');
+
   Future<void> dispose() async {
     _players.remove(id);
     await _controller.close();
@@ -118,14 +291,22 @@ class MpvPlayer {
   }
 }
 
-/// Shows the video of [player]. Uses hybrid composition so the native SurfaceView
-/// is composited by Android, not copied through a Flutter texture.
+/// Shows the video of [player]. Android: hybrid composition, so the native
+/// SurfaceView is composited by the system, not copied through a Flutter texture.
+/// iOS: a UIView hosting the player's Metal layer.
 class MpvView extends StatelessWidget {
   const MpvView({super.key, required this.player});
   final MpvPlayer player;
 
   @override
   Widget build(BuildContext context) {
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return UiKitView(
+        viewType: 'spyou_mpv/view',
+        creationParams: {'id': player.id},
+        creationParamsCodec: const StandardMessageCodec(),
+      );
+    }
     return PlatformViewLink(
       viewType: 'spyou_mpv/view',
       surfaceFactory: (context, controller) => AndroidViewSurface(
