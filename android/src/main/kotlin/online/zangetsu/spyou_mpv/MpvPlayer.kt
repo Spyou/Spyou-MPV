@@ -9,6 +9,8 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import io.flutter.view.TextureRegistry
 import `is`.xyz.mpv.MPV
 import `is`.xyz.mpv.MPVNode
@@ -22,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Every mpv call runs on this player's own single thread, so the UI thread never
  * blocks on libmpv. Events go back to Dart through [emit] on the main thread.
  */
-internal class MpvPlayer(
+class MpvPlayer(
     private val context: Context,
     val id: Int,
     private val options: Map<String, String>,
@@ -254,6 +256,29 @@ internal class MpvPlayer(
         }
     }
 
+
+    // ---- native SurfaceView ----------------------------------------------------
+    // A SurfaceView mpv draws into, for apps that host the player in a native screen
+    // instead of a Flutter texture. The caller adds it to its own layout.
+    fun createHostView(): SurfaceView {
+        val view = SurfaceView(context)
+        view.holder.addCallback(object : SurfaceHolder.Callback {
+            override fun surfaceCreated(h: SurfaceHolder) {
+                Log.i(TAG, "layer surfaceCreated player=$id")
+                attach(h.surface)
+            }
+            override fun surfaceChanged(h: SurfaceHolder, format: Int, w: Int, hh: Int) {
+                Log.i(TAG, "layer surfaceChanged player=$id ${w}x$hh")
+                resize(w, hh)
+            }
+            override fun surfaceDestroyed(h: SurfaceHolder) {
+                Log.i(TAG, "layer surfaceDestroyed player=$id")
+                // The surface must not be used once this returns, so wait for the detach.
+                call { detachSurfaceNow(); true }
+            }
+        })
+        return view
+    }
 
     private fun attach(surface: Surface) = exec {
         mpv.attachSurface(surface)
