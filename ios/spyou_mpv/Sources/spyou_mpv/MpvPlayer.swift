@@ -36,6 +36,8 @@ final class MpvPlayer {
     private var rememberedCommands: [[String]] = []
     private var restorePlay: Bool?       // set while a rebuilt core is loading
     private var hwdecBeforeBackground: String?
+    /// True once the app really went to the background (not just a notification-centre pull-down).
+    private var wentToBackground = false
 
     // GPU-loss recovery. Main thread only, except `sawLossInLog` (queue).
     private var sawLossInLog = false
@@ -256,9 +258,11 @@ final class MpvPlayer {
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { [weak self] _ in
             self?.queue.async {
                 if self?.hwdecBeforeBackground == nil { self?.hwdecBeforeBackground = self?.getString("hwdec-current") }
+                self?.sendLifecycle("inactive")
             }
         })
         observers.append(nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { [weak self] _ in
+            self?.queue.async { self?.wentToBackground = true; self?.sendLifecycle("background") }
             // Keep drawing if Picture in Picture is up or about to start by itself.
             if let pip = self?.pip, pip.keepsPlaybackAlive || pip.startsAutomatically { return }
             self?.queue.async { self?.setString("vid", "no") }
@@ -267,7 +271,13 @@ final class MpvPlayer {
             self?.queue.async { self?.setString("vid", "auto") }
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
+            // Picture in Picture can be cancelled by a quick app switch without telling us. If it
+            // isn't really up, give the screen its video back, or the picture stays frozen.
+            self?.pip?.resyncAfterForeground()
             self?.restoreHardwareDecodingIfLost()
+            // The Flutter side only hears pause *changes*; say where we really are, so a button
+            // that got out of step with mpv can't stay wrong.
+            self?.queue.async { self?.reportRealState() }
             DispatchQueue.main.async { if self?.lossPending == true { self?.scheduleProbe(after: 0) } }
         })
     }
@@ -280,10 +290,16 @@ final class MpvPlayer {
     private func restoreHardwareDecodingIfLost() {
         let configured = options["hwdec"] ?? "videotoolbox"
         guard configured != "no" else { return }
-        if pip?.isActive == true { queue.async { self.hwdecBeforeBackground = nil }; return }
+        if pip?.isActive == true { queue.async { self.hwdecBeforeBackground = nil; self.wentToBackground = false }; return }
         queue.async {
+            // Only after a real stay in the background. Pulling down the notification centre also
+            // ends in "active", but nothing was taken from us, and the frame check below can
+            // misfire there (drawing pauses) and restart the decoder for nothing.
+            let wasBackground = self.wentToBackground
+            self.wentToBackground = false
             let before = self.hwdecBeforeBackground ?? ""
             self.hwdecBeforeBackground = nil
+            guard wasBackground else { return }
             guard !before.isEmpty, before != "no" else { return }
             let now = self.getString("hwdec-current") ?? ""
             if now.isEmpty || now == "no" { self.reinitHwdec(configured, why: "decoder lost"); return }
@@ -442,6 +458,23 @@ final class MpvPlayer {
         guard let m = mpv, let c = mpv_get_property_string(m, name) else { return nil }
         defer { mpv_free(c) }
         return String(cString: c)
+    }
+
+    // MARK: lifecycle report
+
+    /// Tells the Flutter side (and its log) about app state changes, with the pause/video state.
+    private func sendLifecycle(_ what: String) {
+        let paused = getString("pause") ?? "?", vid = getString("vid") ?? "?"
+        send("lifecycle", name: what, value: "pause=\(paused) vid=\(vid) hwdec=\(getString("hwdec-current") ?? "?") pip=\(pip?.isActive == true)")
+    }
+
+    /// Sends mpv's real pause state again, even though it did not change.
+    private func reportRealState() {
+        guard let flag = getString("pause") else { return }
+        let paused = flag == "yes"
+        pauseLock.lock(); pausedFlag = paused; pauseLock.unlock()
+        send("property", name: "pause", value: paused)
+        sendLifecycle("active")
     }
 
     // MARK: events

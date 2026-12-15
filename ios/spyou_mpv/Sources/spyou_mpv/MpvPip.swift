@@ -53,6 +53,17 @@ final class MpvPip: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
         metalLayer.pipSink = self
     }
 
+    /// Back in the foreground: if the system says Picture in Picture is not showing, make sure we
+    /// are not still holding the video back for it.
+    func resyncAfterForeground() {
+        DispatchQueue.main.async {
+            guard let c = self.controller, !c.isPictureInPictureActive else { return }
+            self.isStarting = false
+            self.isActive = false
+            self.metalLayer?.pipConsumesVideo = false
+        }
+    }
+
     func setAutomatic(_ on: Bool) { controller?.canStartPictureInPictureAutomaticallyFromInline = on }
 
     func start() {
