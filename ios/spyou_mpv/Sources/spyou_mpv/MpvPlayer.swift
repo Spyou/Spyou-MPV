@@ -468,12 +468,18 @@ final class MpvPlayer {
         send("lifecycle", name: what, value: "pause=\(paused) vid=\(vid) hwdec=\(getString("hwdec-current") ?? "?") pip=\(pip?.isActive == true)")
     }
 
-    /// Sends mpv's real pause state again, even though it did not change.
-    private func reportRealState() {
+    /// Sends mpv's real pause state again, even though it did not change. mpv only reports
+    /// changes, and a player that starts already playing never reports one, so the Flutter side
+    /// would keep its "paused" default while the video plays.
+    private func sendRealPause() {
         guard let flag = getString("pause") else { return }
         let paused = flag == "yes"
         pauseLock.lock(); pausedFlag = paused; pauseLock.unlock()
         send("property", name: "pause", value: paused)
+    }
+
+    private func reportRealState() {
+        sendRealPause()
         sendLifecycle("active")
     }
 
@@ -495,6 +501,7 @@ final class MpvPlayer {
                 fileLoaded = true
                 if let play = restorePlay { restorePlay = nil; finishRestore(play: play) }
                 send("file-loaded")
+                sendRealPause()
             case MPV_EVENT_LOG_MESSAGE:
                 let m = ev.data.assumingMemoryBound(to: mpv_event_log_message.self).pointee
                 if let t = m.text, String(cString: t).contains("VK_ERROR_DEVICE_LOST") { onDeviceLost() }
