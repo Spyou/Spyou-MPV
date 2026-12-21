@@ -250,8 +250,11 @@ final class MpvPlayer {
     }
 
     // MARK: background / foreground
-    // The GPU can't render while the app is in the background; drop the video
-    // track there (audio keeps going) and bring it back on return.
+    // The GPU can't render while the app is in the background, so we stop handing out
+    // drawables there (audio keeps going) and resume on return. The video track stays
+    // selected throughout: disabling it instead made mpv drop its demuxer cache for the
+    // video stream, so returning to the foreground always had to reseek and rebuffer
+    // from the network, which is the stall/cache-loss this avoids.
 
     private func watchLifecycle() {
         let nc = NotificationCenter.default
@@ -265,10 +268,10 @@ final class MpvPlayer {
             self?.queue.async { self?.wentToBackground = true; self?.sendLifecycle("background") }
             // Keep drawing if Picture in Picture is up or about to start by itself.
             if let pip = self?.pip, pip.keepsPlaybackAlive || pip.startsAutomatically { return }
-            self?.queue.async { self?.setString("vid", "no") }
+            self?.metalLayer.renderingSuspended = true
         })
         observers.append(nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.queue.async { self?.setString("vid", "auto") }
+            self?.metalLayer.renderingSuspended = false
         })
         observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { [weak self] _ in
             // Picture in Picture can be cancelled by a quick app switch without telling us. If it
