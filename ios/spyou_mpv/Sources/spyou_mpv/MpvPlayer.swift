@@ -90,6 +90,9 @@ final class MpvPlayer {
         metalLayer.backgroundColor = UIColor.black.cgColor
         if #available(iOS 16.0, *) { metalLayer.wantsExtendedDynamicRangeContent = true }
         metalLayer.anchorPoint = .zero
+        // Start at screen size. A local file can be ready before the view has sized the layer, and
+        // mpv gives up on the picture (sound only) if the layer is empty at that moment.
+        resize(bounds: UIScreen.main.bounds, scale: UIScreen.main.scale)
 
         queue.sync { self.setup() }
         if options["pip"] == "true" { pip = MpvPip(player: self, metalLayer: metalLayer) }
